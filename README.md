@@ -13,7 +13,7 @@ Donors usually get an email receipt and no say. On a ledger they can get more: a
 - **Receipt NFTs** that state only what the ledger, or a settled card charge, proves. There's one receipt per gift and a minimum amount, so card-testing bots don't get receipts.
 - **One dynamic donor card per person:** non-transferable, revocable with a published reason and an appeal date, and replaced (not duplicated) when a wallet is lost.
 - **Salted donor IDs and a verification credential (XLS-70)** that shows "verified" without personal data.
-- **Vote tallies that respect the snapshot.** Card money counts only after it can't be charged back, and every gift is counted once.
+- **Vote tallies that respect the snapshot.** Only gifts made by the snapshot count, card money counts only after it can't be charged back, refunds always come off, and every gift is counted once (a ledger gift by its transaction hash).
 - **Flags for vote problems:** bursts of new cards voting the same way, and likely vote buying, such as shared control keys or one account paying many voters.
 - **A check donors can run before accepting a card,** so a scam "free card" that is really a sell offer is caught.
 
@@ -25,12 +25,12 @@ import * as card from "./blocks/donor-card.js";
 const reg = card.createCardRegistry();
 card.registerCard(reg, donorId, { address: donorWallet.address, nftId });
 card.addGift(reg, donorId, { usd: 300, atMs: Date.now(), method: "ledger", ref: giftTxHash });
-const result = card.tallyVotes(votes, snapshotIds, reg, { ballot: ["Option A", "Option B"] });
+const result = card.tallyVotes(votes, snapshotIds, reg, { ballot: ["Option A", "Option B"], snapshotMs });   // only gifts made by the snapshot count
 ```
 
 ## How it's been tested
 
-`npm test`: **17 attacks, all blocked**, 4 honest checks (vote buying, fake receipts, card testing). The full suite adds many more:
+`npm test`: **24 attacks, all blocked**, and 7 honest checks (vote buying, fake receipts, card testing). The full suite adds many more:
 
 - Borrowed votes and stolen identities.
 - Chargebacks after a vote.
@@ -46,7 +46,7 @@ const result = card.tallyVotes(votes, snapshotIds, reg, { ballot: ["Option A", "
 
 ## Part of XRPL Building Blocks
 
-This add-on is one piece of [XRPL Building Blocks](https://github.com/Ledger-building-blocks/xrpl-building-blocks), open tools for putting real-world money flows on the XRP Ledger so anyone can follow a dollar. That repository has every add-on together, the full attack suite (631 attacks, all blocked), a Testnet runner and the threat model. The watchdog that reads the ledger for warning signs is [Ledger Watch](https://github.com/Ledger-watch/ledger-watch).
+This add-on is one piece of [XRPL Building Blocks](https://github.com/Ledger-building-blocks/xrpl-building-blocks), open tools for putting real-world money flows on the XRP Ledger so anyone can follow a dollar. That repository has every add-on together, the full attack suite (638 attacks, all blocked), a Testnet runner and the threat model. The watchdog that reads the ledger for warning signs is [Ledger Watch](https://github.com/Ledger-watch/ledger-watch).
 
 **Status:** this is the core, not the finished building. It's tested hard but not yet audited by an outside firm. Use it on Testnet first. Ideas, issues and forks are welcome.
 

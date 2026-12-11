@@ -170,29 +170,40 @@ export const CARD_CLEAR_DAYS = 120;
 /** Record one gift. method: "ledger" (final) or "card" (counts for voting after CARD_CLEAR_DAYS). ref: the gift's
     ledger transaction hash or card charge id; each can be counted only once in a registry. */
 const giftRefs = new WeakMap();   // per registry: every gift reference already counted (one gift, one donor, once)
+/* One spelling per reference, so a gift can't be counted twice as "ABC" and "ABC\u200B": invisible characters and
+   spaces are removed; a ledger reference must be exactly a 64-character transaction hash (no "0x"), compared in upper
+   case; a card charge id keeps its case, because processors' ids are case-sensitive ("ch_aB1" and "ch_Ab1" differ). */
+const INVISIBLE = /[\p{Cf}\p{Zl}\p{Zp}\s]/gu;
+export function giftRefKey(method, ref) {
+  const r = String(ref ?? "").normalize("NFKC").replace(INVISIBLE, "");
+  if (!r) throw new Error("a gift needs its reference (the ledger transaction hash or the card charge id), so it can't be counted twice");
+  if (method === "ledger") { if (!/^[0-9A-Fa-f]{64}$/.test(r)) throw new Error("a ledger gift's reference must be its 64-character transaction hash"); return "ledger:" + r.toUpperCase(); }
+  return method + ":" + r;
+}
 export function addGift(reg, donorId, { usd, atMs, method, ref }) {
   const c = reg.get(donorId); if (!c) throw new Error("no card");
-  if (typeof ref !== "string" || !ref.trim()) throw new Error("a gift needs its reference (the ledger transaction hash or the card charge id), so it can't be counted twice");
+  if (method !== "ledger" && method !== "card") throw new Error('gift method must be "ledger" or "card"');
   const refs = giftRefs.get(reg) || new Set(); giftRefs.set(reg, refs);
-  const key = method + ":" + ref.trim().toUpperCase();
+  const key = giftRefKey(method, ref);
   if (refs.has(key)) throw new Error("this gift is already counted (for this or another donor)");
   if (!(Number.isFinite(usd) && usd > 0)) throw new Error("a gift must be a positive amount");
   if (!Number.isFinite(atMs) || atMs > Date.now() + 5 * 60e3) throw new Error("gift date is missing or in the future");
-  if (method !== "ledger" && method !== "card") throw new Error('gift method must be "ledger" or "card"');
-  refs.add(key); (c.gifts = c.gifts || []).push({ usd, atMs, method, ref: ref.trim() }); c.totalUSD = +((c.totalUSD || 0) + usd).toFixed(2);
+  refs.add(key); (c.gifts = c.gifts || []).push({ usd, atMs, method, ref: key.slice(method.length + 1) }); c.totalUSD = +((c.totalUSD || 0) + usd).toFixed(2);
   return c;
 }
 /** What counts toward the voting minimum right now: cleared gifts, minus any refunds and chargebacks. */
-export function votingUSD(c, nowMs = Date.now(), clearDays = CARD_CLEAR_DAYS) {
-  const cleared = (c.gifts || []).reduce((s, g) => s + (g.method === "ledger" || nowMs - g.atMs >= clearDays * 86400e3 ? g.usd : 0), 0);
-  const pulledBack = (c.gifts || []).reduce((s, g) => s + g.usd, 0) - (c.totalUSD || 0);   // refunds and chargebacks
+/* untilMs: only gifts made up to this moment count (pass the snapshot time, so power bought during a vote doesn't). */
+export function votingUSD(c, nowMs = Date.now(), clearDays = CARD_CLEAR_DAYS, untilMs = Infinity) {
+  const cleared = (c.gifts || []).reduce((s, g) => s + (g.atMs <= untilMs && (g.method === "ledger" || nowMs - g.atMs >= clearDays * 86400e3) ? g.usd : 0), 0);
+  // refunds and chargebacks: tracked on their own, so an imported lump total can't hide them
+  const pulledBack = Math.max(c.pulledBackUSD || 0, (c.gifts || []).reduce((s, g) => s + g.usd, 0) - (c.totalUSD || 0));
   return Math.max(0, +(cleared - Math.max(0, pulledBack)).toFixed(2));
 }
 /** A refund or chargeback lowers the total; returns whether the card is still vote-eligible. */
 export function applyChargeback(reg, donorId, usd, voteMinUSD = VOTE_MIN_USD) {
   const c = reg.get(donorId); if (!c) throw new Error("no card");
   if (!(Number.isFinite(usd) && usd > 0)) throw new Error("a refund or chargeback must be a positive amount");
-  c.totalUSD = Math.max(0, +(c.totalUSD - usd).toFixed(2));
+  c.totalUSD = Math.max(0, +(c.totalUSD - usd).toFixed(2)); c.pulledBackUSD = +((c.pulledBackUSD || 0) + usd).toFixed(2);
   return { totalUSD: c.totalUSD, eligible: !c.revoked && c.totalUSD >= voteMinUSD };
 }
 const revokeMemo = (reason, appealDays) => [{ Memo: { MemoData: xrpl.convertStringToHex(JSON.stringify({ t: "card-revoke", r: reason,
@@ -217,11 +228,15 @@ export async function replaceCard(client, issuer, reg, donorId, newDonorWallet, 
   if (!fresh || who !== "kyc:" + String(donorId).slice(0, 16)) throw new Error("the new wallet hasn't been re-verified as this donor (no matching KYC credential)");
   if (!old.revoked) await revokeWithReason(client, issuer, reg, donorId, { reason: "wallet replaced by owner after re-verification", appealDays: 0 });
   const minted = await mintCard(client, issuer, newDonorWallet, { t: "card", tot: old.totalUSD, ...cardFields });
-  reg.set(donorId, { address: newDonorWallet.address, nftId: minted.nftId, totalUSD: old.totalUSD, gifts: [...(old.gifts || [])], revoked: false, history: [...old.history, old] });
+  reg.set(donorId, { address: newDonorWallet.address, nftId: minted.nftId, totalUSD: old.totalUSD, pulledBackUSD: old.pulledBackUSD || 0, gifts: [...(old.gifts || [])], revoked: false, history: [...old.history, old] });
   return minted;
 }
 /** Count votes: only cards in the snapshot, still active at count time, one vote per donor ID. */
-export function tallyVotes(votes, snapshotIds, reg, { ballot, voteMinUSD = VOTE_MIN_USD, nowMs = Date.now(), cardClearDays = CARD_CLEAR_DAYS } = {}) {
+/* snapshotMs (required): when the voter list was frozen. Only gifts made by then count toward the minimum, so voting
+   power can't be bought during the vote. nowMs can't be in the future (that would make card gifts look cleared). */
+export function tallyVotes(votes, snapshotIds, reg, { ballot, voteMinUSD = VOTE_MIN_USD, nowMs = Date.now(), cardClearDays = CARD_CLEAR_DAYS, snapshotMs } = {}) {
+  if (!Number.isFinite(snapshotMs)) throw new Error("say when the snapshot was taken (snapshotMs): only gifts made by then count toward voting");
+  if (!(Number.isFinite(nowMs) && nowMs <= Date.now() + 5 * 60e3)) throw new Error("the count's clock can't be in the future");
   if (!(Number.isFinite(cardClearDays) && cardClearDays >= CARD_CLEAR_DAYS)) throw new Error(`card gifts must clear for at least ${CARD_CLEAR_DAYS} days before they count toward voting`);
   const allowed = ballot ? new Set(ballot) : null;   // pass the ballot so write-in or junk choices can't be counted
   const counted = new Map(), rejected = [];
@@ -231,7 +246,7 @@ export function tallyVotes(votes, snapshotIds, reg, { ballot, voteMinUSD = VOTE_
     else if (!snapshotIds.has(v.donorId)) rejected.push({ ...v, why: "not eligible at the snapshot" });
     else if (!card || card.revoked) rejected.push({ ...v, why: "card revoked before the count" });
     else if (card.address !== v.address) rejected.push({ ...v, why: "vote came from a replaced wallet" });
-    else if (!(votingUSD(card, nowMs, cardClearDays) >= voteMinUSD)) { rejected.push({ ...v, why: "below the voting minimum (counting only cleared gifts, after refunds)" }); counted.delete(v.donorId); }
+    else if (!(votingUSD(card, nowMs, cardClearDays, snapshotMs) >= voteMinUSD)) { rejected.push({ ...v, why: "below the voting minimum (counting only cleared gifts, after refunds)" }); counted.delete(v.donorId); }
     else counted.set(v.donorId, v.choice);                     // last vote per person wins; one person, one vote
   }
   const totals = Object.create(null); for (const c of counted.values()) totals[c] = (totals[c] || 0) + 1;   // choices are voters' own words: no built-in names

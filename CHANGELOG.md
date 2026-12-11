@@ -2,6 +2,17 @@
 
 Every fix here was found by a round of deliberate attacks against the code, run after the previous round's fixes. Holes are listed only after they're fixed, and each fix comes with a test that proves it.
 
+## Round 65 (December 2026): donor cards, money that counts toward a vote
+
+7 ways to vote with money that shouldn't count; all 7 got through before the fix and are blocked now (`test/attacks65.test.js`).
+
+- **One gift, counted twice.** Adding the same gift again with an invisible character, a "0x" in front or extra spaces made it look new. References are now compared in one form, and a ledger gift's reference must be its 64-character transaction hash. This also fixes a false alarm: two card charges whose ids differ only in case were treated as one.
+- **A refund hidden behind an imported total.** A card created with a lump total could absorb a refund, so the refunded money still counted. Refunds are now tracked on their own.
+- **Power bought during the vote.** A gift made after the snapshot counted toward the voting minimum (the Beanstalk pattern). The count now requires the snapshot time and only counts gifts made by then.
+- **A clock set ahead.** Running the count with a future clock made last week's card gifts look cleared. The count's clock can't be in the future.
+
+**Upgrading:** `tallyVotes` now requires `snapshotMs`, and a ledger gift's `ref` must be its transaction hash.
+
 ## 0.1.0 — first release (December 2026)
 
 The core of this add-on (donor-card), after 61 rounds of attacks on the whole collection.
