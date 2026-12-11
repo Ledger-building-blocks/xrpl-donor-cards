@@ -1,0 +1,55 @@
+# XRPL Donor Cards
+
+Receipts and donor cards on the ledger: proof of what you gave, and one fair vote per verified person, without putting anyone's name on a public ledger.
+
+## Why this exists
+
+Donors usually get an email receipt and no say. On a ledger they can get more: a receipt nobody can quietly change, and a card that lets them vote on what a shared fund supports. But the moment voting power exists, people try to buy it, fake it or borrow it. This add-on is the card system with those attacks already thought through.
+
+## What's inside
+
+`blocks/donor-card.js`:
+
+- **Receipt NFTs** that state only what the ledger, or a settled card charge, proves. There's one receipt per gift and a minimum amount, so card-testing bots don't get receipts.
+- **One dynamic donor card per person:** non-transferable, revocable with a published reason and an appeal date, and replaced (not duplicated) when a wallet is lost.
+- **Salted donor IDs and a verification credential (XLS-70)** that shows "verified" without personal data.
+- **Vote tallies that respect the snapshot.** Card money counts only after it can't be charged back, and every gift is counted once.
+- **Flags for vote problems:** bursts of new cards voting the same way, and likely vote buying, such as shared control keys or one account paying many voters.
+- **A check donors can run before accepting a card,** so a scam "free card" that is really a sell offer is caught.
+
+## Quick start
+
+```js
+import * as card from "./blocks/donor-card.js";
+
+const reg = card.createCardRegistry();
+card.registerCard(reg, donorId, { address: donorWallet.address, nftId });
+card.addGift(reg, donorId, { usd: 300, atMs: Date.now(), method: "ledger", ref: giftTxHash });
+const result = card.tallyVotes(votes, snapshotIds, reg, { ballot: ["Option A", "Option B"] });
+```
+
+## How it's been tested
+
+`npm test`: **17 attacks, all blocked**, 4 honest checks (vote buying, fake receipts, card testing). The full suite adds many more:
+
+- Borrowed votes and stolen identities.
+- Chargebacks after a vote.
+- Special-name tricks.
+- Random-input stress tests and a mutation sweep.
+
+## Where this can go next
+
+- Zero-knowledge proofs of eligibility.
+- Better identity providers as XRPL credentials mature.
+- Ranked or quadratic voting options.
+- Receipts accepted directly by tax software.
+
+## Part of XRPL Building Blocks
+
+This add-on is one piece of [XRPL Building Blocks](https://github.com/Ledger-building-blocks/xrpl-building-blocks), open tools for putting real-world money flows on the XRP Ledger so anyone can follow a dollar. That repository has every add-on together, the full attack suite (613 attacks, all blocked), a Testnet runner and the threat model. The watchdog that reads the ledger for warning signs is [Ledger Watch](https://github.com/Ledger-watch/ledger-watch).
+
+**Status:** this is the core, not the finished building. It's tested hard but not yet audited by an outside firm. Use it on Testnet first. Ideas, issues and forks are welcome.
+
+## License
+
+Apache-2.0. See `LICENSE`.

@@ -1,0 +1,309 @@
+/* Donor receipts, donor card and verified-donor credential
+   - Receipt NFT: one per gift, non-transferable, issued as a zero-price offer the donor must ACCEPT
+     (accepting proves they control the wallet).
+   - Donor card: one per donor, non-transferable, issuer-burnable (revocable for fraud) and mutable
+     (DynamicNFT, NFTokenModify) so the running total and voting status update in place.
+   - KYC credential (XLS-70): a verification provider writes "verified" to the donor's wallet; the donor accepts.
+     Holds a hashed ID only, never a name. Votes should count only from wallets with a valid credential.
+   The issuer never holds donor keys: every donor-side step is signed by the donor's own wallet.
+
+   Card rules (enforced by the helpers at the bottom of this file):
+   - One active card per verified person: cards are keyed by a SALTED donor ID made by the KYC provider,
+     so ten wallets still mean one card, and the ID can't be traced back to a person by guessing.
+   - Lost or stolen wallet: the donor re-verifies, the old card is burned with a reason on the ledger, and a new card
+     with the same running total goes to the new wallet. The burned card stops counting immediately.
+   - Chargebacks and refunds lower the card total and can remove vote eligibility.
+   - Votes are tallied against the eligibility snapshot; a card revoked after the snapshot has its vote thrown out.
+   - Every revocation posts its reason and an appeal deadline on the ledger. Nobody loses a card silently.
+   - Cards don't pass to heirs; an inactive card simply stays as a record. */
+// SPDX-License-Identifier: Apache-2.0
+// Part of XRPL Building Blocks (open tools for transparent organizations on the XRP Ledger). Standalone: copy this one file.
+// Needs: npm install xrpl   (tested with xrpl 5.4.0). Works in Node 18+ and modern browsers.
+import * as xrpl from "xrpl";
+
+/** Autofill, sign, submit and wait; throws unless the result is tesSUCCESS. */
+async function submit(client, wallet, tx) {
+  const prepared = await client.autofill(tx);
+  const signed = wallet.sign(prepared);
+  const res = await client.submitAndWait(signed.tx_blob);
+  const code = res.result.meta.TransactionResult;
+  if (code !== "tesSUCCESS") throw new Error(code);
+  return res.result;
+}
+export const TF_BURNABLE = 0x00000001, TF_MUTABLE = 0x00000010;
+export const TAXON_RECEIPT = 7002, TAXON_CARD = 7003;
+const RIPPLE_EPOCH = 946684800, LSF_ACCEPTED = 0x00010000;
+const uri = obj => { const h = xrpl.convertStringToHex(JSON.stringify(obj)); if (h.length > 512) throw new Error("URI over 256 bytes"); return h; };
+
+/** Issue an NFT to the donor as a zero-price sell offer, then the donor accepts it. */
+async function giveTo(client, issuer, donor, nftId) {
+  const o = await submit(client, issuer, { TransactionType: "NFTokenCreateOffer", Account: issuer.address, NFTokenID: nftId,
+    Amount: "0", Destination: donor.address, Flags: 1 });
+  const offer = o.meta.offer_id || ((o.meta.AffectedNodes || []).map(n => n.CreatedNode).find(c => c && c.LedgerEntryType === "NFTokenOffer") || {}).LedgerIndex;
+  const a = await submit(client, donor, { TransactionType: "NFTokenAcceptOffer", Account: donor.address, NFTokenSellOffer: offer });
+  return a.hash;
+}
+/** DONOR SIDE: check an NFT offer before accepting it. Scam pages ask donors to "accept your donor card" with an
+    offer that is really a SELL offer with a price, or a look-alike NFT from another account. Accept only if this
+    returns ok. offerId comes from the page; everything checked is read from the ledger. */
+export async function checkCardOffer(client, offerId, { issuer, donor, taxons = [TAXON_CARD, TAXON_RECEIPT] }) {
+  const reasons = [];
+  let o; try { o = (await client.request({ command: "ledger_entry", index: offerId, ledger_index: "validated" })).result.node; } catch (e) { return { ok: false, reasons: ["offer not found on the ledger"] }; }
+  if (!o || o.LedgerEntryType !== "NFTokenOffer") return { ok: false, reasons: ["that isn't an NFT offer"] };
+  if (!((o.Flags || 0) & 1)) reasons.push("this is a BUY offer: accepting it would sell something of yours");
+  if (o.Amount !== "0") reasons.push(`this offer has a PRICE (${typeof o.Amount === "object" ? o.Amount.value + " " + o.Amount.currency : Number(o.Amount) / 1e6 + " XRP"}): a real donor card or receipt is always free`);
+  if (o.Owner !== issuer) reasons.push(`offer comes from ${o.Owner}, not the official issuer ${issuer}`);
+  if (o.Destination !== donor) reasons.push("offer isn't addressed to your wallet");
+  const id = String(o.NFTokenID || "");
+  if (!/^[0-9A-F]{64}$/i.test(id)) reasons.push("malformed NFT id");
+  else {
+    let nftIssuer = ""; try { nftIssuer = xrpl.encodeAccountID(xrpl.convertHexToBytes ? xrpl.convertHexToBytes(id.slice(8, 48)) : Uint8Array.from(id.slice(8, 48).match(/../g).map(h => parseInt(h, 16)))); } catch (_) {}
+    if (nftIssuer !== issuer) reasons.push(`the NFT was made by ${nftIssuer || "an unknown account"}, not the official issuer`);
+    const seq = parseInt(id.slice(56, 64), 16), taxon = (parseInt(id.slice(48, 56), 16) ^ ((Math.imul(384160001, seq) + 2459) >>> 0)) >>> 0;
+    if (!taxons.includes(taxon)) reasons.push(`not a donor card or receipt (category ${taxon})`);
+  }
+  return { ok: reasons.length === 0, reasons };
+}
+/* A receipt is what a donor shows for a tax deduction, so it states only what the ledger (or the card processor)
+   proves, once per gift:
+   - method "ledger": giftTx is read from the ledger: validated, successful, a Payment from THIS donor to `org`; the
+     receipt's usd can't exceed what was actually delivered (valueOf prices it; partial payments count as delivered)
+   - method "card": only once the charge has SETTLED, with the processor's reference (card-testing bots push thousands
+     of tiny charges with stolen cards, and chargebacks follow), and not below minUSD (default $5)
+   - issued: your database's set of gifts already receipted (giftTx hash or "card:" + processorRef); required */
+export const RECEIPT_MIN_USD = 5;
+export async function mintReceipt(client, issuer, donor, { hashedId, usd, giftTx, method, org, valueOf, issued, settled, processorRef, minUSD = RECEIPT_MIN_USD }) {
+  if (!(issued instanceof Set)) throw new Error("pass `issued` (the gifts already receipted) so one gift can't get two receipts");
+  if (!(Number.isFinite(usd) && usd >= minUSD)) throw new Error(`receipts start at $${minUSD}`);
+  let key;
+  if (method === "ledger") {
+    if (!/^[0-9A-F]{64}$/i.test(String(giftTx || ""))) throw new Error("a ledger gift's receipt needs the gift's transaction hash");
+    if (!org || typeof valueOf !== "function") throw new Error("pass `org` (your receiving account) and `valueOf` (prices) to check the gift");
+    const r = (await client.request({ command: "tx", transaction: giftTx })).result || {}, t = r.tx_json || r;
+    if (!r.validated) throw new Error("the gift isn't validated on the ledger yet");
+    if (!r.meta || r.meta.TransactionResult !== "tesSUCCESS") throw new Error("the gift transaction failed on the ledger");
+    if (t.TransactionType !== "Payment" || t.Account !== donor.address || t.Destination !== org) throw new Error("that transaction isn't a payment from this donor to the organization");
+    const delivered = r.meta.delivered_amount;
+    if (delivered == null || delivered === "unavailable") throw new Error("the ledger doesn't say how much the gift delivered");
+    const worth = Number(await valueOf(delivered));
+    if (!(worth > 0) || usd > worth * 1.01) throw new Error(`the gift delivered about $${(worth || 0).toFixed(2)}; a receipt can't say $${usd}`);
+    key = giftTx.toUpperCase();
+  } else if (method === "card") {
+    if (!processorRef) throw new Error("a card gift's receipt needs the payment processor's reference for the charge");
+    if (settled !== true) throw new Error("the card charge hasn't settled yet (stolen-card tests and chargebacks come before settlement)");
+    key = "card:" + processorRef;
+  } else throw new Error('say how the gift was made: method "ledger" or "card"');
+  if (issued.has(key)) throw new Error("this gift already has a receipt");
+  issued.add(key);   // reserved before minting, so two requests at once can't both pass
+  try {
+    const m = await submit(client, issuer, { TransactionType: "NFTokenMint", Account: issuer.address,
+      URI: uri({ t: "receipt", h: hashedId, usd, d: new Date().toISOString().slice(0, 10), tx: method === "ledger" ? key.slice(0, 16) : "card" }),
+      NFTokenTaxon: TAXON_RECEIPT, Flags: 0 });
+    const id = m.meta.nftoken_id; return { nftId: id, acceptHash: await giveTo(client, issuer, donor, id) };
+  } catch (e) { if (/^te[cfm][A-Z_]/.test(e.message)) issued.delete(key); throw e; }   // released only if the ledger definitely refused
+}
+export async function mintCard(client, issuer, donor, card) {
+  let m, mutable = true;
+  try { m = await submit(client, issuer, { TransactionType: "NFTokenMint", Account: issuer.address, URI: uri(card), NFTokenTaxon: TAXON_CARD, Flags: TF_BURNABLE | TF_MUTABLE }); }
+  catch (e) { mutable = false; m = await submit(client, issuer, { TransactionType: "NFTokenMint", Account: issuer.address, URI: uri(card), NFTokenTaxon: TAXON_CARD, Flags: TF_BURNABLE }); }
+  const id = m.meta.nftoken_id; return { nftId: id, mutable, acceptHash: await giveTo(client, issuer, donor, id) };
+}
+export async function updateCard(client, issuer, donorAddress, nftId, card) {
+  return (await submit(client, issuer, { TransactionType: "NFTokenModify", Account: issuer.address, Owner: donorAddress, NFTokenID: nftId, URI: uri(card) })).hash;
+}
+export async function revokeCard(client, issuer, donorAddress, nftId) {
+  return (await submit(client, issuer, { TransactionType: "NFTokenBurn", Account: issuer.address, Owner: donorAddress, NFTokenID: nftId })).hash;
+}
+
+/* ---- KYC credential ---- */
+export const credType = (name = "KYC-v1") => xrpl.convertStringToHex(name);
+export async function issueCredential(client, kycIssuer, donor, { type = credType(), hashedId, validDays = 365 }) {
+  const exp = Math.floor(Date.now() / 1000) - RIPPLE_EPOCH + validDays * 86400;
+  const c = await submit(client, kycIssuer, { TransactionType: "CredentialCreate", Account: kycIssuer.address, Subject: donor.address,
+    CredentialType: type, Expiration: exp, URI: xrpl.convertStringToHex("kyc:" + String(hashedId).slice(0, 16)) });
+  const a = await submit(client, donor, { TransactionType: "CredentialAccept", Account: donor.address, Issuer: kycIssuer.address, CredentialType: type });
+  return { createHash: c.hash, acceptHash: a.hash, expiration: exp };
+}
+/** True only if the credential exists, was accepted by the subject, and hasn't expired. */
+export async function hasValidCredential(client, { subject, issuer, type = credType() }) {
+  try {
+    const r = await client.request({ command: "ledger_entry", credential: { subject, issuer, credential_type: type }, ledger_index: "validated" });
+    const n = r.result.node; if (!n) return false;
+    return (Number(n.Flags) & LSF_ACCEPTED) !== 0 && (!n.Expiration || n.Expiration > Math.floor(Date.now() / 1000) - RIPPLE_EPOCH);
+  } catch (_) { return false; }
+}
+export async function deleteCredential(client, kycIssuer, { subject, type = credType() }) {
+  return (await submit(client, kycIssuer, { TransactionType: "CredentialDelete", Account: kycIssuer.address, Subject: subject, CredentialType: type })).hash;
+}
+
+/* ---------------- card rules ---------------- */
+const enc = new TextEncoder();
+async function sha256Hex(str) { const d = await globalThis.crypto.subtle.digest("SHA-256", enc.encode(str)); return [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, "0")).join("").toUpperCase(); }
+/** Run by the KYC provider only. The salt is the provider's secret; without it the ID can't be reversed by guessing names. */
+/* Keyed to the verified government ID number and birth date, never the spelling of a name: "Ann" and "Anne" with the
+   same ID are the same person. (Name-only matching is kept only as a fallback when no ID number is available.) */
+export async function saltedDonorId(providerSalt, { legalName, birthDate, govIdLast4, govIdNumber, govIdCountry = "US" }) {
+  if (!providerSalt || providerSalt.length < 32) throw new Error("provider salt must be a long secret");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(birthDate || ""))) throw new Error("birth date must be written YYYY-MM-DD (one spelling per person)");
+  if (govIdNumber != null) { const id = String(govIdNumber).normalize("NFKC").replace(/[\s-]+/g, "");
+    if (!/^[A-Za-z0-9]+$/.test(id)) throw new Error("ID number may only contain letters A–Z and digits (look-alike characters are refused)"); }
+  const n = v => String(v || "").trim().toLowerCase().replace(/[\s-]+/g, "");
+  const norm = govIdNumber ? ["id", n(govIdCountry), n(String(govIdNumber).normalize("NFKC")), n(birthDate)].join("|")   // full-width digits = normal digits
+                           : [legalName, birthDate, govIdLast4].map(v => String(v || "").trim().toLowerCase().replace(/\s+/g, " ")).join("|");
+  return sha256Hex(providerSalt + "|" + norm);
+}
+/** In-memory registry of active cards by donor ID (persist it however you like; the ledger is the source of truth). */
+export function createCardRegistry() { return new Map(); }
+export function registerCard(reg, donorId, { address, nftId, totalUSD = 0, appealApproved = false }) {
+  const cur = reg.get(donorId);
+  if (cur && !cur.revoked) throw new Error("this person already has an active card; use replaceCard for a new wallet");
+  if (cur && cur.revoked && !/^wallet replaced/.test(cur.reason || "") && !appealApproved) throw new Error(`card was revoked (${cur.reason || "no reason recorded"}); a new card needs an approved appeal`);
+  // a lump totalUSD has no dates, so it can't prove the money cleared: it never counts toward voting on its own
+  reg.set(donorId, { address, nftId, totalUSD, gifts: [], revoked: false, history: cur ? [...cur.history, cur] : [] });
+  return reg.get(donorId);
+}
+export const VOTE_MIN_USD = 250;
+/* Card money can be pulled back (chargebacks) for months, so it only counts toward VOTING once it has cleared.
+   Gifts made on the ledger are final and count right away. (Beanstalk, Apr 2022: power held for a moment passed a vote
+   that drained the treasury. Here that would be card gifts made before the snapshot and charged back after the payout.) */
+export const CARD_CLEAR_DAYS = 120;
+/** Record one gift. method: "ledger" (final) or "card" (counts for voting after CARD_CLEAR_DAYS). ref: the gift's
+    ledger transaction hash or card charge id; each can be counted only once in a registry. */
+const giftRefs = new WeakMap();   // per registry: every gift reference already counted (one gift, one donor, once)
+export function addGift(reg, donorId, { usd, atMs, method, ref }) {
+  const c = reg.get(donorId); if (!c) throw new Error("no card");
+  if (typeof ref !== "string" || !ref.trim()) throw new Error("a gift needs its reference (the ledger transaction hash or the card charge id), so it can't be counted twice");
+  const refs = giftRefs.get(reg) || new Set(); giftRefs.set(reg, refs);
+  const key = method + ":" + ref.trim().toUpperCase();
+  if (refs.has(key)) throw new Error("this gift is already counted (for this or another donor)");
+  if (!(Number.isFinite(usd) && usd > 0)) throw new Error("a gift must be a positive amount");
+  if (!Number.isFinite(atMs) || atMs > Date.now() + 5 * 60e3) throw new Error("gift date is missing or in the future");
+  if (method !== "ledger" && method !== "card") throw new Error('gift method must be "ledger" or "card"');
+  refs.add(key); (c.gifts = c.gifts || []).push({ usd, atMs, method, ref: ref.trim() }); c.totalUSD = +((c.totalUSD || 0) + usd).toFixed(2);
+  return c;
+}
+/** What counts toward the voting minimum right now: cleared gifts, minus any refunds and chargebacks. */
+export function votingUSD(c, nowMs = Date.now(), clearDays = CARD_CLEAR_DAYS) {
+  const cleared = (c.gifts || []).reduce((s, g) => s + (g.method === "ledger" || nowMs - g.atMs >= clearDays * 86400e3 ? g.usd : 0), 0);
+  const pulledBack = (c.gifts || []).reduce((s, g) => s + g.usd, 0) - (c.totalUSD || 0);   // refunds and chargebacks
+  return Math.max(0, +(cleared - Math.max(0, pulledBack)).toFixed(2));
+}
+/** A refund or chargeback lowers the total; returns whether the card is still vote-eligible. */
+export function applyChargeback(reg, donorId, usd, voteMinUSD = VOTE_MIN_USD) {
+  const c = reg.get(donorId); if (!c) throw new Error("no card");
+  if (!(Number.isFinite(usd) && usd > 0)) throw new Error("a refund or chargeback must be a positive amount");
+  c.totalUSD = Math.max(0, +(c.totalUSD - usd).toFixed(2));
+  return { totalUSD: c.totalUSD, eligible: !c.revoked && c.totalUSD >= voteMinUSD };
+}
+const revokeMemo = (reason, appealDays) => [{ Memo: { MemoData: xrpl.convertStringToHex(JSON.stringify({ t: "card-revoke", r: reason,
+  appealUntil: new Date(Date.now() + appealDays * 86400e3).toISOString().slice(0, 10) })) } }];
+/** Revoke for fraud or error: burns the card with the reason and appeal deadline written on the ledger. */
+export async function revokeWithReason(client, issuer, reg, donorId, { reason, appealDays = 30 }) {
+  const c = reg.get(donorId); if (!c || c.revoked) throw new Error("no active card");
+  if (!reason) throw new Error("a revocation must state its reason");
+  const r = await submit(client, issuer, { TransactionType: "NFTokenBurn", Account: issuer.address, Owner: c.address, NFTokenID: c.nftId, Memos: revokeMemo(reason, appealDays) });
+  c.revoked = true; c.revokedAt = Date.now(); c.reason = reason;
+  return r.hash;
+}
+/** Lost or stolen wallet: after the donor re-verifies, burn the old card and issue a new one with the same total. */
+/* The new wallet must hold a valid KYC credential from kycIssuer that names THIS person (its URI carries the start of
+   their donor ID), so nobody can move someone else's card, total and vote to their own wallet. */
+export async function replaceCard(client, issuer, reg, donorId, newDonorWallet, cardFields = {}, { kycIssuer, type = credType() } = {}) {
+  const old = reg.get(donorId); if (!old) throw new Error("no card on record for this person");
+  if (!kycIssuer) throw new Error("replaceCard needs the KYC issuer, so the new wallet's re-verification can be checked");
+  let node = null; try { node = (await client.request({ command: "ledger_entry", credential: { subject: newDonorWallet.address, issuer: kycIssuer, credential_type: type }, ledger_index: "validated" })).result.node; } catch (_) {}
+  const fresh = node && (Number(node.Flags) & LSF_ACCEPTED) && (!node.Expiration || node.Expiration > Math.floor(Date.now() / 1000) - RIPPLE_EPOCH);
+  let who = ""; try { who = xrpl.convertHexToString(node.URI || ""); } catch (_) {}
+  if (!fresh || who !== "kyc:" + String(donorId).slice(0, 16)) throw new Error("the new wallet hasn't been re-verified as this donor (no matching KYC credential)");
+  if (!old.revoked) await revokeWithReason(client, issuer, reg, donorId, { reason: "wallet replaced by owner after re-verification", appealDays: 0 });
+  const minted = await mintCard(client, issuer, newDonorWallet, { t: "card", tot: old.totalUSD, ...cardFields });
+  reg.set(donorId, { address: newDonorWallet.address, nftId: minted.nftId, totalUSD: old.totalUSD, gifts: [...(old.gifts || [])], revoked: false, history: [...old.history, old] });
+  return minted;
+}
+/** Count votes: only cards in the snapshot, still active at count time, one vote per donor ID. */
+export function tallyVotes(votes, snapshotIds, reg, { ballot, voteMinUSD = VOTE_MIN_USD, nowMs = Date.now(), cardClearDays = CARD_CLEAR_DAYS } = {}) {
+  if (!(Number.isFinite(cardClearDays) && cardClearDays >= CARD_CLEAR_DAYS)) throw new Error(`card gifts must clear for at least ${CARD_CLEAR_DAYS} days before they count toward voting`);
+  const allowed = ballot ? new Set(ballot) : null;   // pass the ballot so write-in or junk choices can't be counted
+  const counted = new Map(), rejected = [];
+  for (const v of votes) {
+    const card = reg.get(v.donorId);
+    if (allowed && !allowed.has(v.choice)) rejected.push({ ...v, why: "not an option on the ballot" });
+    else if (!snapshotIds.has(v.donorId)) rejected.push({ ...v, why: "not eligible at the snapshot" });
+    else if (!card || card.revoked) rejected.push({ ...v, why: "card revoked before the count" });
+    else if (card.address !== v.address) rejected.push({ ...v, why: "vote came from a replaced wallet" });
+    else if (!(votingUSD(card, nowMs, cardClearDays) >= voteMinUSD)) { rejected.push({ ...v, why: "below the voting minimum (counting only cleared gifts, after refunds)" }); counted.delete(v.donorId); }
+    else counted.set(v.donorId, v.choice);                     // last vote per person wins; one person, one vote
+  }
+  const totals = Object.create(null); for (const c of counted.values()) totals[c] = (totals[c] || 0) + 1;   // choices are voters' own words: no built-in names
+  return { totals: Object.fromEntries(Object.entries(totals)), counted: counted.size, rejected };   // a normal object again; "__proto__" stays a plain entry
+}
+
+/** Vote-buying / stolen-identity signal: many cards created close together that all vote the same way.
+    cards: [{ donorId, createdMs }], votes: [{ donorId, choice }]. Returns groups that need human review. */
+export function flagVoteClusters(cards, votes, { windowHours = 48, minGroup = 20, sameShare = 0.9,
+  longer = [{ windowHours: 7 * 24, minGroup: 40, sameShare: 0.8 }, { windowHours: 30 * 24, minGroup: 80, sameShare: 0.8 }] } = {}) {
+  // a ring that stays just under the 48-hour alarm still shows up over a week or a month
+  const all = [{ windowHours, minGroup, sameShare }, ...longer].flatMap(w => clustersIn(cards, votes, w));
+  all.sort((a, b) => a.fromMs - b.fromMs);
+  const merged = [];
+  for (const f of all) { const last = merged[merged.length - 1];
+    if (last && f.fromMs <= last.toMs && f.choice === last.choice) Object.assign(last, { toMs: Math.max(last.toMs, f.toMs), size: Math.max(last.size, f.size), share: Math.max(last.share, f.share) });
+    else merged.push({ ...f }); }
+  return merged;   // "needs review", never automatic removal
+}
+/** Vote buying (LobbyFi 2025 ran an open market for DAO votes; bribe sites pay voters on-chain). Old, real donors can
+    sell their vote, so the new-card alarm above can't see it. This reads each voter's wallet and flags, for review:
+    - several voters whose wallets are controlled by the same outside key (regular key) or signer
+    - several voters paid by the same account in the weeks around the vote (and, with traceFunders, by accounts that
+      were all funded by the same account)
+    ignore: your own accounts (card issuer, receipts); exchanges: big exchange wallets (they pay everyone). */
+export async function flagVoteSelling(client, votes, { voteAtMs, windowDays = 14, minShared = 5, ignore = [], exchanges = [], traceFunders = false } = {}) {
+  if (!Number.isFinite(voteAtMs)) throw new Error("flagVoteSelling needs voteAtMs (when the vote happened)");
+  const skip = new Set([...ignore, ...exchanges]), lo = voteAtMs - windowDays * 86400e3, hi = voteAtMs + windowDays * 86400e3;
+  const byKey = Object.create(null), bySigner = Object.create(null), byPayer = Object.create(null), add = (m, k, v) => { (m[k] = m[k] || new Set()).add(v); };
+  const incoming = async (acct, from = -Infinity, to = Infinity) => {
+    const out = []; let marker, pages = 0;
+    do { const r = (await client.request({ command: "account_tx", account: acct, limit: 200, marker })).result;
+      for (const t of r.transactions || []) { const tx = t.tx_json || t.tx || {}, ms = (tx.date + RIPPLE_EPOCH) * 1000;
+        if (tx.TransactionType === "Payment" && tx.Destination === acct && t.meta && t.meta.TransactionResult === "tesSUCCESS" && ms >= from && ms <= to) out.push({ from: tx.Account, ms }); }
+      marker = r.marker; } while (marker && ++pages < 10);
+    return out; };
+  for (const v of votes) {
+    const a = v.address;
+    try { const d = (await client.request({ command: "account_info", account: a, ledger_index: "validated" })).result.account_data; if (d.RegularKey) add(byKey, d.RegularKey, a); } catch (_) {}
+    try { for (const o of (await client.request({ command: "account_objects", account: a, type: "signer_list", ledger_index: "validated" })).result.account_objects || [])
+      for (const e of o.SignerEntries || []) add(bySigner, e.SignerEntry.Account, a); } catch (_) {}
+    try { for (const p of await incoming(a, lo, hi)) if (!skip.has(p.from)) add(byPayer, p.from, a); } catch (_) {}
+  }
+  const flags = [], big = (m, kind, what) => { for (const [k, s] of Object.entries(m)) if (s.size >= minShared) flags.push({ reason: kind, account: k, voters: [...s], detail: what(k, s.size) }); };
+  big(byKey, "shared_control_key", (k, n) => `${n} voters' wallets can be signed for by the same key ${k}`);
+  big(bySigner, "shared_signer", (k, n) => `${k} is a signer on ${n} voters' wallets`);
+  big(byPayer, "common_payer", (k, n) => `${k} paid ${n} voters within ${windowDays} days of the vote`);
+  if (traceFunders) {   // payers who each stay under the alarm, but were all funded by the same account
+    const byFunder = Object.create(null);
+    for (const [payer, s] of Object.entries(byPayer)) { if (s.size >= minShared) continue;
+      let f = null; try { const inc = await incoming(payer); inc.sort((x, y) => x.ms - y.ms); f = inc.length ? inc[0].from : null; } catch (_) {}
+      if (f && !skip.has(f)) for (const v of s) add(byFunder, f, v); }
+    big(byFunder, "common_payer_funder", (k, n) => `${n} voters were paid by different accounts that were all funded by ${k}`);
+  }
+  return flags;   // "needs review": a shared key can be an honest family or custodian, so a person decides
+}
+function clustersIn(cards, votes, { windowHours, minGroup, sameShare }) {
+  const choice = new Map(votes.map(v => [v.donorId, v.choice])), sorted = [...cards].filter(c => choice.has(c.donorId)).sort((a, b) => a.createdMs - b.createdMs);
+  // one pass with running counts (a flood of cards must not make this check hang): cnt = votes per choice in the
+  // window, byCount = which choices have each count, so the leading choice is always known without recounting
+  const flags = [], cnt = new Map(), byCount = new Map(); let i = 0, top = 0;
+  const move = (c, d) => { const n = cnt.get(c) || 0, m = n + d; if (n) byCount.get(n).delete(c); if (m) { if (!byCount.has(m)) byCount.set(m, new Set()); byCount.get(m).add(c); cnt.set(c, m); } else cnt.delete(c);
+    if (m > top) top = m; while (top > 0 && !(byCount.get(top) && byCount.get(top).size)) top--; };
+  for (let j = 0; j < sorted.length; j++) {
+    move(choice.get(sorted[j].donorId), +1);
+    while (sorted[j].createdMs - sorted[i].createdMs > windowHours * 3600e3) { move(choice.get(sorted[i].donorId), -1); i++; }
+    const size = j - i + 1;
+    if (size >= minGroup && top / size >= sameShare) {
+      const lead = byCount.get(top).values().next().value, last = flags[flags.length - 1], endMs = sorted[j].createdMs;
+      if (last && sorted[i].createdMs <= last.toMs) Object.assign(last, { toMs: endMs, size: Math.max(last.size, size) });
+      else flags.push({ fromMs: sorted[i].createdMs, toMs: endMs, size, choice: lead, share: +(top / size).toFixed(2) });
+    }
+  }
+  return flags;
+}
