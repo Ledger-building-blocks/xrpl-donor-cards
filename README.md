@@ -1,5 +1,7 @@
 # XRPL Donor Cards
 
+[![tests](https://github.com/Ledger-building-blocks/xrpl-donor-cards/actions/workflows/test.yml/badge.svg)](https://github.com/Ledger-building-blocks/xrpl-donor-cards/actions/workflows/test.yml)
+
 Receipts and donor cards on the ledger: proof of what you gave, and one fair vote per verified person, without putting anyone's name on a public ledger.
 
 ## Why this exists
