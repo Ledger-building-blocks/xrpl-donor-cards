@@ -105,7 +105,10 @@ export async function mintReceipt(client, issuer, donor, { hashedId, usd, giftTx
 export async function mintCard(client, issuer, donor, card) {
   let m, mutable = true;
   try { m = await submit(client, issuer, { TransactionType: "NFTokenMint", Account: issuer.address, URI: uri(card), NFTokenTaxon: TAXON_CARD, Flags: TF_BURNABLE | TF_MUTABLE }); }
-  catch (e) { mutable = false; m = await submit(client, issuer, { TransactionType: "NFTokenMint", Account: issuer.address, URI: uri(card), NFTokenTaxon: TAXON_CARD, Flags: TF_BURNABLE }); }
+  catch (e) {   // retry without the mutable flag ONLY if the ledger definitely refused the first mint (a tem code: never applied);
+    // after a timeout the first card may exist, and a second mint would make two cards
+    if (!/^tem[A-Z_]+$/.test(String(e.message))) throw e;
+    mutable = false; m = await submit(client, issuer, { TransactionType: "NFTokenMint", Account: issuer.address, URI: uri(card), NFTokenTaxon: TAXON_CARD, Flags: TF_BURNABLE }); }
   const id = m.meta.nftoken_id; return { nftId: id, mutable, acceptHash: await giveTo(client, issuer, donor, id) };
 }
 export async function updateCard(client, issuer, donorAddress, nftId, card) {
