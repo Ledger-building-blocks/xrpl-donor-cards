@@ -5,7 +5,7 @@
   "type": "module",
   "license": "Apache-2.0",
   "scripts": {
-    "test": "node test/attacks45.test.js && node test/attacks54.test.js && node test/attacks65.test.js"
+    "test": "node test/attacks45.test.js && node test/attacks54.test.js && node test/attacks65.test.js && node test/attacks76.test.js"
   },
   "dependencies": {
     "xrpl": "5.4.0"
