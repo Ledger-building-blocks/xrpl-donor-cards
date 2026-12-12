@@ -146,7 +146,7 @@ async function sha256Hex(str) { const d = await globalThis.crypto.subtle.digest(
 /* Keyed to the verified government ID number and birth date, never the spelling of a name: "Ann" and "Anne" with the
    same ID are the same person. (Name-only matching is kept only as a fallback when no ID number is available.) */
 export async function saltedDonorId(providerSalt, { legalName, birthDate, govIdLast4, govIdNumber, govIdCountry = "US" }) {
-  if (!providerSalt || providerSalt.length < 32) throw new Error("provider salt must be a long secret");
+  if (!providerSalt || providerSalt.length < 32 || new Set(String(providerSalt)).size < 12) throw new Error("provider salt must be a long, random secret (32+ characters, not a repeated pattern)");
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(birthDate || ""))) throw new Error("birth date must be written YYYY-MM-DD (one spelling per person)");
   if (govIdNumber != null) { const id = String(govIdNumber).normalize("NFKC").replace(/[\s-]+/g, "");
     if (!/^[A-Za-z0-9]+$/.test(id)) throw new Error("ID number may only contain letters A–Z and digits (look-alike characters are refused)"); }

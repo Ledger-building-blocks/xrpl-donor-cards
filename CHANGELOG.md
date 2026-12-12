@@ -2,6 +2,16 @@
 
 Every fix here was found by a round of deliberate attacks against the code, run after the previous round's fixes. Holes are listed only after they're fixed, and each fix comes with a test that proves it.
 
+## Round 70 (December 2026): unscrambling contacts and IDs
+
+5 attacks on the privacy of the people these tools serve; all 5 got through before the fix and are blocked now (`test/attacks70.test.js`).
+
+- **Phone numbers.** A recipient's contact was kept exactly as given. If that was the phone number, or a plain hash of it, a leaked database would reveal every recipient's phone (there are only about 10 billion US numbers, so a plain hash can be reversed by trying them all). The store now keeps only a tag keyed with its secret, whatever it's given. `contactTag(store, phone)` gives the same tag, to look up a flagged contact.
+- **The key next to the data.** Saving the store as JSON also saved its secret. The secret is now hidden from `JSON.stringify`; keep it in an environment variable or key vault and pass it back with `createStore({ secret })`.
+- **Weak secrets.** A patterned store secret or donor-ID salt like "aaaa…" was accepted. Both must now be long and varied.
+
+**Upgrading:** keep the store's secret outside your database and pass it to `createStore({ secret })` after a restart.
+
 ## Round 67 (December 2026): "an error means it didn't happen", everywhere else
 
 The round-66 bug (reading a vague error as "nothing happened") was looked for in every block. It turned up in two more places; all 4 attacks got through before the fix and are blocked now (`test/attacks67.test.js`).
