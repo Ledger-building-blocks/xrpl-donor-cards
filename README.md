@@ -30,6 +30,13 @@ card.addGift(reg, donorId, { usd: 300, atMs: Date.now(), method: "ledger", ref: 
 const result = card.tallyVotes(votes, snapshotIds, reg, { ballot: ["Option A", "Option B"], snapshotMs });   // only gifts made by the snapshot count
 ```
 
+## What you have to supply
+
+`createCardRegistry()` keeps its records in memory. Nothing is written to disk for you.
+
+- **Save the registry yourself** (a database or a file) and load it again on start-up. A program that restarts with an empty registry forgets who already holds a card, which gifts were counted and which cards were revoked.
+- **One writer at a time.** Two programs working from separate copies can each issue a card to the same person.
+
 ## How it's been tested
 
 `npm test`: **24 attacks, all blocked**, and 7 honest checks (vote buying, fake receipts, card testing). The full suite adds many more:
@@ -48,7 +55,7 @@ const result = card.tallyVotes(votes, snapshotIds, reg, { ballot: ["Option A", "
 
 ## Part of XRPL Building Blocks
 
-This add-on is one piece of [XRPL Building Blocks](https://github.com/Ledger-building-blocks/xrpl-building-blocks), open tools for putting real-world money flows on the XRP Ledger so anyone can follow a dollar. That repository has every add-on together, the full attack suite (727 attacks, all blocked), a Testnet runner and the threat model. The watchdog that reads the ledger for warning signs is [Ledger Watch](https://github.com/Ledger-watch/ledger-watch).
+This add-on is one piece of [XRPL Building Blocks](https://github.com/Ledger-building-blocks/xrpl-building-blocks), open tools for putting real-world money flows on the XRP Ledger so anyone can follow a dollar. That repository has every add-on together, the full attack suite (742 attacks, all blocked), a Testnet runner and the threat model. The watchdog that reads the ledger for warning signs is [Ledger Watch](https://github.com/Ledger-watch/ledger-watch).
 
 **Status:** this is the core, not the finished building. It's tested hard but not yet audited by an outside firm. Use it on Testnet first. Ideas, issues and forks are welcome.
 
