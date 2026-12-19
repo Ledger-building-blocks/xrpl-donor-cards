@@ -13,7 +13,7 @@ const GIFT = "AB".repeat(32);
 /* fake ledger: the gift transaction as given; minting and offers always succeed */
 const ledger = (gift = {}) => { let n = 0; return {
   autofill: async t => ({ ...t, Fee: "12", Sequence: ++n, LastLedgerSequence: 99999 }),
-  submitAndWait: async () => ({ result: { hash: "H" + n, meta: { TransactionResult: "tesSUCCESS", nftoken_id: "00".repeat(32), offer_id: "CD".repeat(32) } } }),
+  submitAndWait: async () => ({ result: { validated: true, hash: "H" + n, meta: { TransactionResult: "tesSUCCESS", nftoken_id: "00".repeat(32), offer_id: "CD".repeat(32) } } }),
   request: async q => { if (q.command === "tx") return { result: { validated: true, meta: { TransactionResult: "tesSUCCESS", delivered_amount: "10000000" }, tx_json: { TransactionType: "Payment", Account: donor.address, Destination: org, Amount: "10000000" }, ...gift } }; throw new Error("unexpected " + q.command); } }; };
 const valueOf = async a => typeof a === "string" ? Number(a) / 1e6 * 2 : Number(a.value);   // XRP at $2
 const mint = (o = {}, gift) => card.mintReceipt(ledger(gift), issuer, donor, { hashedId: "h1", usd: 20, giftTx: GIFT, method: "ledger", org, valueOf, issued: new Set(), ...o }).then(() => true);
