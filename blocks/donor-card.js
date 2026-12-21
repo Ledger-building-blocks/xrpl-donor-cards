@@ -351,3 +351,16 @@ function clustersIn(cards, votes, { windowHours, minGroup, sameShare }) {
   }
   return flags;
 }
+
+// Restore the per-registry gift index when opening a persistent snapshot.
+export function restoreGiftRefs(registry) {
+  const refs = new Set(), pending = [...registry.values()], seen = new Set();
+  while (pending.length) {
+    const card = pending.pop();
+    if (seen.has(card)) continue;
+    seen.add(card);
+    for (const gift of card.gifts ?? []) refs.add(giftRefKey(gift.method, gift.ref));
+    for (const previous of card.history ?? []) pending.push(previous);
+  }
+  giftRefs.set(registry, refs);
+}

@@ -66,3 +66,8 @@ This project was built with AI assistance: the code, tests and attack rounds wer
 ## License
 
 Apache-2.0. See `LICENSE`.
+
+### Local persistence
+
+Use the synchronous adapters in `blocks/file-store.js` on one POSIX host. Supply an absolute directory under a private, trusted parent. Each call may update a single string-keyed JSON record. Do network work separately. Creation uses exclusive open, updates use a synced temporary file and rename. Operations serialize and scan this small registry. After a crash, stop all writers and reconcile any lock, incomplete record or pending file before resuming. Keep backups. This adapter stores sensitive records in plaintext.
+Call `withCards(dir, cards => registerCard(cards, donorId, details))`. Use the same wrapper for addGift and reads.
