@@ -1,11 +1,12 @@
 {
   "name": "xrpl-donor-cards",
   "version": "0.1.0",
-  "description": "",
+  "description": "Gift receipts and donor cards as NFTs on the XRP Ledger, with one fair vote per verified person. Testnet only, not audited.",
+  "homepage": "https://github.com/Ledger-building-blocks/xrpl-donor-cards#readme",
   "type": "module",
   "license": "Apache-2.0",
   "scripts": {
-    "test": "node test/file-store.test.js && node test/attacks45.test.js && node test/attacks54.test.js && node test/attacks65.test.js && node test/attacks76.test.js"
+    "test": "node scripts/run-tests.mjs"
   },
   "dependencies": {
     "xrpl": "5.4.0"

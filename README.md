@@ -41,7 +41,7 @@ const result = card.tallyVotes(votes, snapshotIds, reg, { ballot: ["Option A", "
 
 ## How it's been tested
 
-`npm test`: **24 attacks, all blocked**, and 7 honest checks (vote buying, fake receipts, card testing). The full suite adds many more:
+`npm test`: **31 attacks, all blocked**, and 8 honest checks (vote buying, fake receipts, card testing). The full suite adds many more:
 
 - Borrowed votes and stolen identities.
 - Chargebacks after a vote.
@@ -57,7 +57,7 @@ const result = card.tallyVotes(votes, snapshotIds, reg, { ballot: ["Option A", "
 
 ## Part of XRPL Building Blocks
 
-This add-on is one piece of [XRPL Building Blocks](https://github.com/Ledger-building-blocks/xrpl-building-blocks), open tools for putting real-world money flows on the XRP Ledger so anyone can follow a dollar. That repository has every add-on together, the full attack suite (789 attacks, all blocked), a Testnet runner and the threat model. The watchdog that reads the ledger for warning signs is [Ledger Watch](https://github.com/Ledger-watch/ledger-watch).
+This add-on is one piece of [XRPL Building Blocks](https://github.com/Ledger-building-blocks/xrpl-building-blocks), open tools for putting real-world money flows on the XRP Ledger so anyone can follow a dollar. That repository has every add-on together, the full attack suite, a live Testnet demo, a Testnet test page and the threat model. The watchdog that reads the ledger for warning signs is [Ledger Watch](https://github.com/Ledger-watch/ledger-watch).
 
 **Status:** this is the core, not the finished building. It's tested hard but not yet audited by an outside firm. Use it on Testnet first. Ideas, issues and forks are welcome.
 
