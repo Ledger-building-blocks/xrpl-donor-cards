@@ -2,6 +2,31 @@
 
 Every fix here was found by a round of deliberate attacks against the code, run after the previous round's fixes. Holes are listed only after they're fixed, and each fix comes with a test that proves it.
 
+## Round 84 (December 2026): the first outside review by a second AI
+
+A second AI (not the one that wrote this code) was given the add-on cold and asked to break it. It read the code, wrote its own attacks, ran them, and then switched checks off one at a time to see whether the tests noticed. Several attacks got through, and many single checks could be switched off without any test in this add-on noticing. All of that is fixed here, and each fix is a test that fails on the old code. This entry covers what could be read from the review's summary; its full report may add more.
+
+**Donor cards**
+
+- **A back-dated card gift cleared at once.** The 120-day clearing clock ran from whatever date the caller gave. It now also counts from when the gift was recorded, unless the caller states that the processor confirmed the date (`CHARGE_DATE_VERIFIED`). **This changes behaviour.**
+- **A donor revoked for fraud could come back through the lost-wallet path**, which never read why the old card was revoked. The appeal rule now applies there too. A revoked card no longer takes gifts.
+- **A registry rebuilt by hand from saved data forgot which gifts were already counted.** It now rebuilds that memory itself.
+- One of the reviewer's findings was checked and **not accepted**: it said the donor-side offer check tests the wrong flag for a sell offer. The ledger's own definitions give that flag the value the check uses. The check had no tests, though, and now has one for each rule.
+
+Every check in this add-on's own code now has a test that notices if it is switched off (re-run after the fixes: all noticed, apart from ones that give the same answer either way). The shared sending code also refuses a fee that isn't a plain whole number of drops.
+
+**Donor cards (from the full report)**
+
+- **Receipts.** One card charge could get two receipts if its reference was spelled with an invisible character; the reference now has one spelling. A refusal before anything was sent (a fee spike) blocked that gift's receipt for good; the reservation is now given back. And when the receipt was minted but handing it over failed, a retry minted a second one; now the receipt stays reserved, the error carries its id, and `offerReceipt` hands it over again.
+- **A card receipt's amount was only what the caller said.** Pass `chargeOf` (a function that reads the charge from the processor) and the receipt is checked against it. Without it, the block trusts your server, and its comments now say so plainly.
+- `applyChargeback` reported "eligible" from the lump total, which the count itself never uses. There is one meaning of eligible now.
+- **The count's settings could be loosened**: a voting minimum of 0, a snapshot a year ahead. They can only be made stricter than the defaults. **This changes behaviour**: `snapshotMs` may not be later than the count.
+- An imported gift with an unknown method voted once it was old enough. Only ledger gifts and cleared card gifts count.
+- **Donor ID 123 and "123" were two people.** A donor ID must be text. The fallback identity (no ID number) now treats hyphens, apostrophes, spacing and full-width letters as one spelling. **This changes the fallback IDs** of names that contain those characters.
+- The cluster check counted one donor listed 20 times as a ring of 20. It counts people.
+- **The vote-buying check read 10 pages of each voter's history and treated the rest as empty.** It now reads 50, and any voter whose history couldn't be read to the end is named in a `history_incomplete` flag instead of being passed as clean.
+- The file store now says which file to look at when a crash left a half-finished update behind.
+
 ## Packaging: the README's test counts now check themselves
 
 - `npm test` now runs `scripts/run-tests.mjs`, which runs every test file, counts the attacks blocked and the honest-use checks that ran, and fails if the README states different numbers. An outside reviewer found several READMEs had fallen behind the tests; with this, a README that is off fails the build.

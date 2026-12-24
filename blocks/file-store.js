@@ -59,7 +59,14 @@ function transact(dir, kind, operation) {
     for (const { id, text } of changes) {
       const target = filename(dir, kind, id);
       const path = before.has(id) ? target + ".pending" : target;
-      const fd = fs.openSync(path, "wx", 0o600);
+      let fd;
+      try { fd = fs.openSync(path, "wx", 0o600); }
+      catch (error) {
+        // outside review (Dec 24): after a crash mid-update, every later update of that record failed with a bare
+        // "EEXIST" and no hint of which file to look at
+        if (error?.code === "EEXIST" && path !== target) throw new Error(`an unfinished update of this record was left behind by a crash: ${path.slice(dir.length + 1)}. Compare it with the record, then remove it (README: after a crash)`);
+        throw error;
+      }
       try { fs.writeFileSync(fd, text); fs.fsyncSync(fd); }
       finally { fs.closeSync(fd); }
       if (path !== target) fs.renameSync(path, target);

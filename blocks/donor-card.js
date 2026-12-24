@@ -43,9 +43,10 @@ async function afterError(client, hash, lastLedger, e) {
 }
 /** Autofill, sign, submit and wait; throws unless the result is tesSUCCESS. */
 async function submit(client, wallet, tx) {
-  const prepared = await client.autofill(tx);
+  // anything that fails before the transaction is sent is marked neverSent, so callers know nothing reached the ledger
+  let prepared; try { prepared = await client.autofill(tx); } catch (e) { const err = e instanceof Error ? e : new Error(String(e)); err.neverSent = true; throw err; }
   // a congested network or a lying server can ask for a huge fee: refuse above the limit instead of paying it
-  if (!(Number(prepared.Fee) <= MAX_FEE_DROPS)) throw new Error(`fee ${prepared.Fee} drops is above the ${MAX_FEE_DROPS}-drop limit: the network is congested or the server is misbehaving; try again later`);
+  if (!(/^\d{1,12}$/.test(String(prepared.Fee)) && Number(prepared.Fee) <= MAX_FEE_DROPS)) { const err = new Error(`fee ${prepared.Fee} drops is above the ${MAX_FEE_DROPS}-drop limit: the network is congested or the server is misbehaving; try again later`); err.neverSent = true; throw err; }
   const signed = wallet.sign(prepared);
   let res;
   try { res = await client.submitAndWait(signed.tx_blob); }
@@ -96,9 +97,13 @@ export async function checkCardOffer(client, offerId, { issuer, donor, taxons = 
      receipt's usd can't exceed what was actually delivered (valueOf prices it; partial payments count as delivered)
    - method "card": only once the charge has SETTLED, with the processor's reference (card-testing bots push thousands
      of tiny charges with stolen cards, and chargebacks follow), and not below minUSD (default $5)
+     This block can't see the card processor. Unless you pass chargeOf, the amount and "settled" for a card gift are
+     what YOUR server says they are, so only call this from the server that holds the processor's records. Pass
+     chargeOf (async processorRef => ({ settled, usd }), read from the processor) and the receipt is checked against
+     it, the way valueOf checks a ledger gift. (Outside review, Dec 24: a $10,000 receipt for a $5 charge passed.)
    - issued: your database's set of gifts already receipted (giftTx hash or "card:" + processorRef); required */
 export const RECEIPT_MIN_USD = 5;
-export async function mintReceipt(client, issuer, donor, { hashedId, usd, giftTx, method, org, valueOf, issued, settled, processorRef, minUSD = RECEIPT_MIN_USD }) {
+export async function mintReceipt(client, issuer, donor, { hashedId, usd, giftTx, method, org, valueOf, issued, settled, processorRef, chargeOf, minUSD = RECEIPT_MIN_USD }) {
   if (!(issued instanceof Set)) throw new Error("pass `issued` (the gifts already receipted) so one gift can't get two receipts");
   if (!(Number.isFinite(usd) && usd >= minUSD)) throw new Error(`receipts start at $${minUSD}`);
   let key;
@@ -117,16 +122,35 @@ export async function mintReceipt(client, issuer, donor, { hashedId, usd, giftTx
   } else if (method === "card") {
     if (!processorRef) throw new Error("a card gift's receipt needs the payment processor's reference for the charge");
     if (settled !== true) throw new Error("the card charge hasn't settled yet (stolen-card tests and chargebacks come before settlement)");
-    key = "card:" + processorRef;
+    if (chargeOf !== undefined) {
+      if (typeof chargeOf !== "function") throw new Error("chargeOf must be a function that reads the charge from the processor");
+      const ch = await chargeOf(processorRef);
+      if (!ch || ch.settled !== true) throw new Error("the processor doesn't show this charge as settled");
+      if (!(typeof ch.usd === "number" && Number.isFinite(ch.usd) && ch.usd > 0) || usd > ch.usd + 0.005) throw new Error(`the processor shows a charge of $${ch && typeof ch.usd === "number" && Number.isFinite(ch.usd) ? ch.usd.toFixed(2) : "?"}; a receipt can't say $${usd}`);
+    }
+    key = giftRefKey("card", processorRef);   // one spelling per charge: "ch_1" and "ch_1" plus an invisible character are the same charge (outside review, Dec 24)
   } else throw new Error('say how the gift was made: method "ledger" or "card"');
   if (issued.has(key)) throw new Error("this gift already has a receipt");
   issued.add(key);   // reserved before minting, so two requests at once can't both pass
-  try {
-    const m = await submit(client, issuer, { TransactionType: "NFTokenMint", Account: issuer.address,
+  /* Outside review (Dec 24), two faults in when the reservation is given back:
+     - a refusal BEFORE anything was sent (the fee limit, a failed autofill) kept the reservation forever, so the gift
+       could never get its receipt and every retry said "already has a receipt";
+     - a failure AFTER the mint (handing the receipt over) gave the reservation back, so a retry minted a SECOND
+       receipt for one gift. Now: given back only when the mint itself certainly did not happen; once the receipt
+       exists it stays reserved, and the error carries the receipt's id so the handover alone can be retried. */
+  let m;
+  try { m = await submit(client, issuer, { TransactionType: "NFTokenMint", Account: issuer.address,
       URI: uri({ t: "receipt", h: hashedId, usd, d: new Date().toISOString().slice(0, 10), tx: method === "ledger" ? key.slice(0, 16) : "card" }),
-      NFTokenTaxon: TAXON_RECEIPT, Flags: 0 });
-    const id = m.meta.nftoken_id; return { nftId: id, acceptHash: await giveTo(client, issuer, donor, id) };
-  } catch (e) { if (/^te[cfm][A-Z_]/.test(e.message)) issued.delete(key); throw e; }   // released only if the ledger definitely refused
+      NFTokenTaxon: TAXON_RECEIPT, Flags: 0 }); }
+  catch (e) { if (e && (e.neverSent === true || /^te[cfm][A-Z_]/.test(e.message))) issued.delete(key); throw e; }
+  const id = m.meta.nftoken_id;
+  try { return { nftId: id, acceptHash: await giveTo(client, issuer, donor, id) }; }
+  catch (e) { const err = new Error(`the receipt was minted (${id}) but handing it to the donor failed: ${e && e.message}. Do not mint again: offer this receipt again with offerReceipt`); err.nftId = id; err.receiptMinted = true; throw err; }
+}
+/** Offer an already-minted receipt to its donor again (after mintReceipt reported that the handover failed). */
+export async function offerReceipt(client, issuer, donor, nftId) {
+  if (!/^[0-9A-F]{64}$/i.test(String(nftId || ""))) throw new Error("offerReceipt needs the receipt's id");
+  return { nftId, acceptHash: await giveTo(client, issuer, donor, nftId) };
 }
 export async function mintCard(client, issuer, donor, card) {
   let m, mutable = true;
@@ -171,6 +195,7 @@ async function sha256Hex(str) { const d = await globalThis.crypto.subtle.digest(
 /** Run by the KYC provider only. The salt is the provider's secret; without it the ID can't be reversed by guessing names. */
 /* Keyed to the verified government ID number and birth date, never the spelling of a name: "Ann" and "Anne" with the
    same ID are the same person. (Name-only matching is kept only as a fallback when no ID number is available.) */
+const INVISIBLE_ID = /[\p{Cf}\p{Zl}\p{Zp}]/gu;
 export async function saltedDonorId(providerSalt, { legalName, birthDate, govIdLast4, govIdNumber, govIdCountry = "US" }) {
   if (!providerSalt || providerSalt.length < 32 || new Set(String(providerSalt)).size < 12) throw new Error("provider salt must be a long, random secret (32+ characters, not a repeated pattern)");
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(birthDate || ""))) throw new Error("birth date must be written YYYY-MM-DD (one spelling per person)");
@@ -178,15 +203,21 @@ export async function saltedDonorId(providerSalt, { legalName, birthDate, govIdL
     if (!/^[A-Za-z0-9]+$/.test(id)) throw new Error("ID number may only contain letters A–Z and digits (look-alike characters are refused)"); }
   const n = v => String(v || "").trim().toLowerCase().replace(/[\s-]+/g, "");
   const norm = govIdNumber ? ["id", n(govIdCountry), n(String(govIdNumber).normalize("NFKC")), n(birthDate)].join("|")   // full-width digits = normal digits
-                           : [legalName, birthDate, govIdLast4].map(v => String(v || "").trim().toLowerCase().replace(/\s+/g, " ")).join("|");
+                           // fallback: one spelling per name too. Full-width letters, hyphens, apostrophes, dots and spacing no
+                           // longer split one person into two ("Anne-Marie" and "Anne Marie"). Outside review, Dec 24.
+                           : [legalName, birthDate, govIdLast4].map(v => String(v || "").normalize("NFKC").replace(INVISIBLE_ID, " ").trim().toLowerCase().replace(/[\s\-‐-―'’.,]+/g, " ").trim()).join("|");
   return sha256Hex(providerSalt + "|" + norm);
 }
 /** In-memory registry of active cards by donor ID (persist it however you like; the ledger is the source of truth). */
 export function createCardRegistry() { return new Map(); }
+/* a donor ID is text. 123 and "123" used to be two people, so one person could hold two cards (outside review, Dec 24). */
+const donorKey = id => { if (typeof id !== "string" || !id || id !== id.normalize("NFKC").replace(/[\p{Cf}\p{Zl}\p{Zp}\s]/gu, "")) throw new Error("a donor ID must be text with no spaces or invisible characters (use saltedDonorId)"); return id; };
 export function registerCard(reg, donorId, { address, nftId, totalUSD = 0, appealApproved = false }) {
+  donorKey(donorId);
+  if (!(typeof totalUSD === "number" && Number.isFinite(totalUSD) && totalUSD >= 0)) throw new Error("a card's starting total must be a number, zero or more");
   const cur = reg.get(donorId);
   if (cur && !cur.revoked) throw new Error("this person already has an active card; use replaceCard for a new wallet");
-  if (cur && cur.revoked && !/^wallet replaced/.test(cur.reason || "") && !appealApproved) throw new Error(`card was revoked (${cur.reason || "no reason recorded"}); a new card needs an approved appeal`);
+  if (cur && cur.revoked && !/^wallet replaced/.test(cur.reason || "") && appealApproved !== true) throw new Error(`card was revoked (${cur.reason || "no reason recorded"}); a new card needs an approved appeal`);
   // a lump totalUSD has no dates, so it can't prove the money cleared: it never counts toward voting on its own
   reg.set(donorId, { address, nftId, totalUSD, gifts: [], revoked: false, history: cur ? [...cur.history, cur] : [] });
   return reg.get(donorId);
@@ -209,21 +240,34 @@ export function giftRefKey(method, ref) {
   if (method === "ledger") { if (!/^[0-9A-Fa-f]{64}$/.test(r)) throw new Error("a ledger gift's reference must be its 64-character transaction hash"); return "ledger:" + r.toUpperCase(); }
   return method + ":" + r;
 }
-export function addGift(reg, donorId, { usd, atMs, method, ref }) {
+/* Outside review (Dec 24), three holes here:
+   - A card gift's 120-day clearing clock ran from the date the caller GAVE, and that date was only checked for being
+     in the future. A charge entered today as "from 200 days ago" cleared at once and could vote. The clock now also
+     counts from when the gift was RECORDED here (this registry's own clock), unless the caller states that the
+     processor confirmed the charge date: { dateVerified: CHARGE_DATE_VERIFIED } (for importing old, settled gifts).
+   - A revoked card kept collecting gifts.
+   - A registry rebuilt by hand from saved data had no memory of which gifts were already counted, so every gift could
+     be counted again. The memory is now rebuilt from the registry itself the first time it is needed. */
+export const CHARGE_DATE_VERIFIED = "the processor confirmed this charge date";
+export function addGift(reg, donorId, { usd, atMs, method, ref }, { dateVerified } = {}) {
   const c = reg.get(donorId); if (!c) throw new Error("no card");
+  if (c.revoked) throw new Error("this card is revoked: it can't take new gifts");
   if (method !== "ledger" && method !== "card") throw new Error('gift method must be "ledger" or "card"');
-  const refs = giftRefs.get(reg) || new Set(); giftRefs.set(reg, refs);
+  if (!giftRefs.has(reg)) restoreGiftRefs(reg);
+  const refs = giftRefs.get(reg);
   const key = giftRefKey(method, ref);
   if (refs.has(key)) throw new Error("this gift is already counted (for this or another donor)");
   if (!(Number.isFinite(usd) && usd > 0)) throw new Error("a gift must be a positive amount");
-  if (!Number.isFinite(atMs) || atMs > Date.now() + 5 * 60e3) throw new Error("gift date is missing or in the future");
-  refs.add(key); (c.gifts = c.gifts || []).push({ usd, atMs, method, ref: key.slice(method.length + 1) }); c.totalUSD = +((c.totalUSD || 0) + usd).toFixed(2);
+  if (!(typeof atMs === "number" && Number.isFinite(atMs) && atMs > 0) || atMs > Date.now() + 5 * 60e3) throw new Error("gift date is missing or in the future");
+  if (dateVerified !== undefined && dateVerified !== CHARGE_DATE_VERIFIED) throw new Error(`dateVerified can only be the exact words "${CHARGE_DATE_VERIFIED}"`);
+  refs.add(key); (c.gifts = c.gifts || []).push({ usd, atMs, method, ref: key.slice(method.length + 1), ...(method === "card" && !dateVerified ? { recordedMs: Date.now() } : {}) }); c.totalUSD = +((c.totalUSD || 0) + usd).toFixed(2);
   return c;
 }
 /** What counts toward the voting minimum right now: cleared gifts, minus any refunds and chargebacks. */
 /* untilMs: only gifts made up to this moment count (pass the snapshot time, so power bought during a vote doesn't). */
 export function votingUSD(c, nowMs = Date.now(), clearDays = CARD_CLEAR_DAYS, untilMs = Infinity) {
-  const cleared = (c.gifts || []).reduce((s, g) => s + (g.atMs <= untilMs && (g.method === "ledger" || nowMs - g.atMs >= clearDays * 86400e3) ? g.usd : 0), 0);
+  // a card gift clears clearDays after the LATER of its charge date and the moment it was recorded here
+  const cleared = (c.gifts || []).reduce((s, g) => s + (g.atMs <= untilMs && (g.method === "ledger" || g.method === "card" && nowMs - Math.max(g.atMs, Number.isFinite(g.recordedMs) ? g.recordedMs : g.atMs) >= clearDays * 86400e3) ? g.usd : 0), 0);
   // refunds and chargebacks: tracked on their own, so an imported lump total can't hide them
   const pulledBack = Math.max(c.pulledBackUSD || 0, (c.gifts || []).reduce((s, g) => s + g.usd, 0) - (c.totalUSD || 0));
   return Math.max(0, +(cleared - Math.max(0, pulledBack)).toFixed(2));
@@ -233,7 +277,8 @@ export function applyChargeback(reg, donorId, usd, voteMinUSD = VOTE_MIN_USD) {
   const c = reg.get(donorId); if (!c) throw new Error("no card");
   if (!(Number.isFinite(usd) && usd > 0)) throw new Error("a refund or chargeback must be a positive amount");
   c.totalUSD = Math.max(0, +(c.totalUSD - usd).toFixed(2)); c.pulledBackUSD = +((c.pulledBackUSD || 0) + usd).toFixed(2);
-  return { totalUSD: c.totalUSD, eligible: !c.revoked && c.totalUSD >= voteMinUSD };
+  // one meaning of "eligible": the same cleared-gifts figure the count uses, never the lump total (outside review, Dec 24)
+  return { totalUSD: c.totalUSD, eligible: !c.revoked && votingUSD(c) >= voteMinUSD };
 }
 const revokeMemo = (reason, appealDays) => [{ Memo: { MemoData: xrpl.convertStringToHex(JSON.stringify({ t: "card-revoke", r: reason,
   appealUntil: new Date(Date.now() + appealDays * 86400e3).toISOString().slice(0, 10) })) } }];
@@ -248,8 +293,12 @@ export async function revokeWithReason(client, issuer, reg, donorId, { reason, a
 /** Lost or stolen wallet: after the donor re-verifies, burn the old card and issue a new one with the same total. */
 /* The new wallet must hold a valid KYC credential from kycIssuer that names THIS person (its URI carries the start of
    their donor ID), so nobody can move someone else's card, total and vote to their own wallet. */
-export async function replaceCard(client, issuer, reg, donorId, newDonorWallet, cardFields = {}, { kycIssuer, type = credType() } = {}) {
+/* Outside review (Dec 24): registerCard refuses a new card after a fraud revocation unless an appeal was approved, but
+   this path never read why the old card was revoked. A donor revoked for fraud could "replace" the card and be back.
+   The same appeal rule now applies here. */
+export async function replaceCard(client, issuer, reg, donorId, newDonorWallet, cardFields = {}, { kycIssuer, type = credType(), appealApproved = false } = {}) {
   const old = reg.get(donorId); if (!old) throw new Error("no card on record for this person");
+  if (old.revoked && !/^wallet replaced/.test(old.reason || "") && appealApproved !== true) throw new Error(`card was revoked (${old.reason || "no reason recorded"}); a new card needs an approved appeal`);
   if (!kycIssuer) throw new Error("replaceCard needs the KYC issuer, so the new wallet's re-verification can be checked");
   let node = null; try { node = (await client.request({ command: "ledger_entry", credential: { subject: newDonorWallet.address, issuer: kycIssuer, credential_type: type }, ledger_index: "validated" })).result.node; } catch (_) {}
   const fresh = node && (Number(node.Flags) & LSF_ACCEPTED) && (!node.Expiration || node.Expiration > Math.floor(Date.now() / 1000) - RIPPLE_EPOCH);
@@ -266,6 +315,11 @@ export async function replaceCard(client, issuer, reg, donorId, newDonorWallet, 
 export function tallyVotes(votes, snapshotIds, reg, { ballot, voteMinUSD = VOTE_MIN_USD, nowMs = Date.now(), cardClearDays = CARD_CLEAR_DAYS, snapshotMs } = {}) {
   if (!Number.isFinite(snapshotMs)) throw new Error("say when the snapshot was taken (snapshotMs): only gifts made by then count toward voting");
   if (!(Number.isFinite(nowMs) && nowMs <= Date.now() + 5 * 60e3)) throw new Error("the count's clock can't be in the future");
+  // outside review (Dec 24): these two could still be loosened. A minimum of 0 let a $1 donor vote, and a snapshot set
+  // a year ahead counted gifts made during the vote. Settings may only be made stricter than the defaults.
+  if (!(typeof voteMinUSD === "number" && Number.isFinite(voteMinUSD) && voteMinUSD >= VOTE_MIN_USD)) throw new Error(`the voting minimum can be raised but not set below $${VOTE_MIN_USD}`);
+  if (!(snapshotMs > 0 && snapshotMs <= nowMs)) throw new Error("the snapshot can't be later than the count");
+  if (!(snapshotIds instanceof Set)) throw new Error("pass the snapshot as a Set of donor IDs");
   if (!(Number.isFinite(cardClearDays) && cardClearDays >= CARD_CLEAR_DAYS)) throw new Error(`card gifts must clear for at least ${CARD_CLEAR_DAYS} days before they count toward voting`);
   const allowed = ballot ? new Set(ballot) : null;   // pass the ballot so write-in or junk choices can't be counted
   const counted = new Map(), rejected = [];
@@ -301,23 +355,28 @@ export function flagVoteClusters(cards, votes, { windowHours = 48, minGroup = 20
     - several voters paid by the same account in the weeks around the vote (and, with traceFunders, by accounts that
       were all funded by the same account)
     ignore: your own accounts (card issuer, receipts); exchanges: big exchange wallets (they pay everyone). */
+const SELL_PAGES = 50;   // 10,000 transactions per voter
 export async function flagVoteSelling(client, votes, { voteAtMs, windowDays = 14, minShared = 5, ignore = [], exchanges = [], traceFunders = false } = {}) {
   if (!Number.isFinite(voteAtMs)) throw new Error("flagVoteSelling needs voteAtMs (when the vote happened)");
   const skip = new Set([...ignore, ...exchanges]), lo = voteAtMs - windowDays * 86400e3, hi = voteAtMs + windowDays * 86400e3;
   const byKey = Object.create(null), bySigner = Object.create(null), byPayer = Object.create(null), add = (m, k, v) => { (m[k] = m[k] || new Set()).add(v); };
   const incoming = async (acct, from = -Infinity, to = Infinity) => {
-    const out = []; let marker, pages = 0;
+    const out = []; let marker, pages = 0; const seenMarkers = new Set();
     do { const r = (await client.request({ command: "account_tx", account: acct, limit: 200, marker })).result;
       for (const t of r.transactions || []) { const tx = t.tx_json || t.tx || {}, ms = (tx.date + RIPPLE_EPOCH) * 1000;
-        if (tx.TransactionType === "Payment" && tx.Destination === acct && t.meta && t.meta.TransactionResult === "tesSUCCESS" && ms >= from && ms <= to) out.push({ from: tx.Account, ms }); }
-      marker = r.marker; } while (marker && ++pages < 10);
+        // a payment with no readable time is kept (it may be inside the window), never silently dropped
+        if (tx.TransactionType === "Payment" && tx.Destination === acct && t.meta && t.meta.TransactionResult === "tesSUCCESS" && !(ms < from) && !(ms > to)) out.push({ from: tx.Account, ms }); }
+      marker = r.marker; if (marker) { const k = JSON.stringify(marker); if (seenMarkers.has(k) || !(r.transactions || []).length) { out.cut = true; break; } seenMarkers.add(k); }
+    } while (marker && ++pages < SELL_PAGES);
+    if (marker) out.cut = true;   // the history didn't end: what was read is not the whole story
     return out; };
+  const unread = new Set();   // voters whose wallets couldn't be read to the end: reported, never passed as clean
   for (const v of votes) {
     const a = v.address;
     try { const d = (await client.request({ command: "account_info", account: a, ledger_index: "validated" })).result.account_data; if (d.RegularKey) add(byKey, d.RegularKey, a); } catch (_) {}
     try { for (const o of (await client.request({ command: "account_objects", account: a, type: "signer_list", ledger_index: "validated" })).result.account_objects || [])
       for (const e of o.SignerEntries || []) add(bySigner, e.SignerEntry.Account, a); } catch (_) {}
-    try { for (const p of await incoming(a, lo, hi)) if (!skip.has(p.from)) add(byPayer, p.from, a); } catch (_) {}
+    try { const inc = await incoming(a, lo, hi); if (inc.cut) unread.add(a); for (const p of inc) if (!skip.has(p.from)) add(byPayer, p.from, a); } catch (_) { unread.add(a); }
   }
   const flags = [], big = (m, kind, what) => { for (const [k, s] of Object.entries(m)) if (s.size >= minShared) flags.push({ reason: kind, account: k, voters: [...s], detail: what(k, s.size) }); };
   big(byKey, "shared_control_key", (k, n) => `${n} voters' wallets can be signed for by the same key ${k}`);
@@ -330,10 +389,15 @@ export async function flagVoteSelling(client, votes, { voteAtMs, windowDays = 14
       if (f && !skip.has(f)) for (const v of s) add(byFunder, f, v); }
     big(byFunder, "common_payer_funder", (k, n) => `${n} voters were paid by different accounts that were all funded by ${k}`);
   }
+  // outside review (Dec 24): a busy voter's history was read for 10 pages and the rest treated as if it didn't exist,
+  // so a bribe buried under newer traffic raised nothing. Wallets that couldn't be read to the end are now named.
+  if (unread.size) flags.push({ reason: "history_incomplete", account: null, voters: [...unread], detail: `${unread.size} voter wallet(s) couldn't be read to the end (too much history, or the server failed): payments to them were not fully checked` });
   return flags;   // "needs review": a shared key can be an honest family or custodian, so a person decides
 }
 function clustersIn(cards, votes, { windowHours, minGroup, sameShare }) {
-  const choice = new Map(votes.map(v => [v.donorId, v.choice])), sorted = [...cards].filter(c => choice.has(c.donorId)).sort((a, b) => a.createdMs - b.createdMs);
+  // people are counted, not lines: a list that names one donor 20 times is one person, not a ring of 20 (outside review, Dec 24)
+  const seenDonor = new Set(), once = cards.filter(c => c && !seenDonor.has(c.donorId) && seenDonor.add(c.donorId));
+  const choice = new Map(votes.map(v => [v.donorId, v.choice])), sorted = once.filter(c => choice.has(c.donorId) && Number.isFinite(c.createdMs)).sort((a, b) => a.createdMs - b.createdMs);
   // one pass with running counts (a flood of cards must not make this check hang): cnt = votes per choice in the
   // window, byCount = which choices have each count, so the leading choice is always known without recounting
   const flags = [], cnt = new Map(), byCount = new Map(); let i = 0, top = 0;

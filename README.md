@@ -29,6 +29,8 @@ import * as card from "./blocks/donor-card.js";
 const reg = card.createCardRegistry();
 card.registerCard(reg, donorId, { address: donorWallet.address, nftId });
 card.addGift(reg, donorId, { usd: 300, atMs: Date.now(), method: "ledger", ref: giftTxHash });
+// a card gift counts toward voting 120 days after it is recorded here; for an old charge whose date the
+// processor has confirmed, add { dateVerified: card.CHARGE_DATE_VERIFIED } as a last argument
 const result = card.tallyVotes(votes, snapshotIds, reg, { ballot: ["Option A", "Option B"], snapshotMs });   // only gifts made by the snapshot count
 ```
 
@@ -41,7 +43,7 @@ const result = card.tallyVotes(votes, snapshotIds, reg, { ballot: ["Option A", "
 
 ## How it's been tested
 
-`npm test`: **31 attacks, all blocked**, and 8 honest checks (vote buying, fake receipts, card testing). The full suite adds many more:
+`npm test`: **201 attacks, all blocked**, and 32 honest checks (vote buying, fake receipts, card testing). The full suite adds many more:
 
 - Borrowed votes and stolen identities.
 - Chargebacks after a vote.

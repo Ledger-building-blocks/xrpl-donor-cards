@@ -9,7 +9,7 @@ async function attack(a, n, fn) { let v; try { v = (await fn()) ? "GOT THROUGH" 
 async function control(n, fn) { let ok = false; try { ok = !!(await fn()); } catch (e) { console.log("   why: " + e.message); } controls.push(ok); console.log(`${ok ? "✓ WORKS      " : "✗ BROKEN     "}  [honest] ${n}`); }
 const DAY = 86400e3, now = Date.now(), HASH = "A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90";
 const fresh = (id = "p1", extra = {}) => { const reg = card.createCardRegistry(); card.registerCard(reg, id, { address: "rA", nftId: "N", ...extra }); return reg; };
-const tally = (reg, opts = {}) => card.tallyVotes([{ donorId: "p1", address: "rA", choice: "A" }], new Set(["p1"]), reg, { snapshotMs: Date.now() + 864e5,  ballot: ["A", "B"], snapshotMs: now - DAY, ...opts }).counted;
+const tally = (reg, opts = {}) => card.tallyVotes([{ donorId: "p1", address: "rA", choice: "A" }], new Set(["p1"]), reg, { snapshotMs: Date.now() - 1,  ballot: ["A", "B"], snapshotMs: now - DAY, ...opts }).counted;
 
 await attack("double count", "Same ledger gift added twice: once as its hash, once with an invisible character on the end", async () => {
   const reg = fresh(); card.addGift(reg, "p1", { usd: 150, atMs: now - 9 * DAY, method: "ledger", ref: HASH });
@@ -34,9 +34,9 @@ await attack("clock", "Count run with a clock set 130 days ahead, so last week's
   return tally(reg, { nowMs: now + 130 * DAY, snapshotMs: now }) > 0; });
 
 await control("Ledger gift before the snapshot counts; vote counted", () => { const reg = fresh(); card.addGift(reg, "p1", { usd: 300, atMs: now - 9 * DAY, method: "ledger", ref: HASH.toLowerCase() }); return tally(reg) === 1; });
-await control("Card gift from 200 days ago (cleared, before the snapshot) counts", () => { const reg = fresh(); card.addGift(reg, "p1", { usd: 300, atMs: now - 200 * DAY, method: "card", ref: "ch_old1" }); return tally(reg) === 1; });
+await control("Card gift from 200 days ago (cleared, before the snapshot) counts", () => { const reg = fresh(); card.addGift(reg, "p1", { usd: 300, atMs: now - 200 * DAY, method: "card", ref: "ch_old1" }, { dateVerified: card.CHARGE_DATE_VERIFIED }); return tally(reg) === 1; });
 await control("Two different card charges with ids that differ only in case are both kept", () => { const reg = fresh();
-  card.addGift(reg, "p1", { usd: 150, atMs: now - 200 * DAY, method: "card", ref: "ch_aB1" }); card.addGift(reg, "p1", { usd: 150, atMs: now - 200 * DAY, method: "card", ref: "ch_Ab1" }); return tally(reg) === 1; });
+  card.addGift(reg, "p1", { usd: 150, atMs: now - 200 * DAY, method: "card", ref: "ch_aB1" }, { dateVerified: card.CHARGE_DATE_VERIFIED }); card.addGift(reg, "p1", { usd: 150, atMs: now - 200 * DAY, method: "card", ref: "ch_Ab1" }, { dateVerified: card.CHARGE_DATE_VERIFIED }); return tally(reg) === 1; });
 const t = results.filter(v => v !== "BLOCKED").length, b = controls.filter(x => !x).length;
 console.log(`\n${results.length} round-65 attacks: ${results.length - t} blocked, ${t} got through · ${controls.length} honest checks: ${controls.length - b} work`);
 if (t || b) process.exitCode = 1;

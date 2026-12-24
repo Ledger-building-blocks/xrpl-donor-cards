@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, statSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withCards } from "../blocks/file-store.js";
-import { registerCard, addGift, votingUSD, CARD_CLEAR_DAYS } from "../blocks/donor-card.js";
+import { registerCard, addGift, votingUSD, CARD_CLEAR_DAYS, CHARGE_DATE_VERIFIED } from "../blocks/donor-card.js";
 function insert(file) {
   try { withCards(file, r=>registerCard(r,"demo",{address:"sample",nftId:"one"})); return true; }
   catch(e) { if (!/already has/.test(e.message)) throw e; return false; }
@@ -22,7 +22,8 @@ if (process.argv[2]) {
     });
     assert.deepEqual((await Promise.all([run(),run()])).sort(),[0,2]);
     assert.equal(await run(),2);
-    const record = () => withCards(file, r=>addGift(r,"demo",{usd:5,atMs:1,method:"card",ref:"sample"}));
+    // an old charge whose date the processor confirmed, so its clearing clock runs from that date (round 84)
+    const record = () => withCards(file, r=>addGift(r,"demo",{usd:5,atMs:1,method:"card",ref:"sample"},{dateVerified:CHARGE_DATE_VERIFIED}));
     record();
     assert.throws(record,/already counted/);
     assert.equal(withCards(file,r=>r.get("demo").totalUSD),5);
